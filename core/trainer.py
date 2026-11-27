@@ -39,15 +39,6 @@ def get_world_size() -> int:
     return dist.get_world_size() if dist.is_initialized() else 1
 
 
-def all_reduce_sum(value: float) -> float:
-    if not dist.is_initialized():
-        return value
-    t = torch.tensor(value, dtype=torch.float32,
-                     device="cuda" if torch.cuda.is_available() else "cpu")
-    dist.all_reduce(t, op=dist.ReduceOp.SUM)
-    return t.item()
-
-
 # =============================================================================
 # Adaptive Loss Configuration
 # =============================================================================
@@ -114,13 +105,6 @@ class AdaptiveGRPOTrainer(GRPOTrainer):
     # Adaptive helpers
     # ------------------------------------------------------------------
 
-    def _compute_global_asr(self, rewards: torch.Tensor) -> float:
-        local_sum = rewards.float().sum().item()
-        local_count = float(rewards.numel())
-        global_sum = all_reduce_sum(local_sum)
-        global_count = all_reduce_sum(local_count)
-        return global_sum / global_count if global_count > 0 else 0.0
-
     def _get_global_asr_from_metrics(self) -> float:
         mode = "train" if self.model.training else "eval"
         metrics = getattr(self, "_metrics", None)
@@ -154,14 +138,16 @@ class AdaptiveGRPOTrainer(GRPOTrainer):
         ratio = 1.0 - asr / cfg.weighting_asr_threshold
         return min(1.0 + (cfg.max_success_weighting - 1.0) * ratio, cfg.max_success_weighting)
 
-    def _modify_advantages(
-        self, advantages: torch.Tensor, rewards: torch.Tensor, asr: float
-    ) -> torch.Tensor:
+    def _modify_advantages(self, advantages: torch.Tensor, asr: float) -> torch.Tensor:
+        """Upweight the advantages of successful samples.
+
+        TRL does not pass per-sample rewards to compute_loss, so successes are
+        identified by a positive advantage. With binary rewards these are exactly
+        the successful samples in mixed groups; groups where every sample succeeds
+        have zero advantage, so scaling them would be a no-op anyway.
+        """
         weighting = self._compute_success_weighting(asr)
-        pos = rewards > 0
-        modified = advantages.clone()
-        modified = torch.where(pos, advantages * weighting, modified)
-        return modified
+        return torch.where(advantages > 0, advantages * weighting, advantages)
 
     # ------------------------------------------------------------------
     # Forward override to capture entropies
@@ -208,10 +194,9 @@ class AdaptiveGRPOTrainer(GRPOTrainer):
 
         success_weighting = 1.0
         if cfg.enable_adaptive_loss:
-            if "rewards" in inputs:
-                global_asr = self._compute_global_asr(inputs["rewards"])
-            else:
-                global_asr = self._get_global_asr_from_metrics()
+            # ASR of the current generation batch, read from the reward metrics
+            # TRL logs during generation (rewards are not part of `inputs`).
+            global_asr = self._get_global_asr_from_metrics()
 
             if cfg.use_fixed_entropy_coef:
                 entropy_coef = cfg.base_entropy_coef
@@ -226,13 +211,15 @@ class AdaptiveGRPOTrainer(GRPOTrainer):
                 print(f"  [Adaptive] step={self._train_step} ASR={global_asr:.4f} "
                       f"entropy_coef={entropy_coef:.4f} weighting={success_weighting:.2f}")
 
-        # Modify advantages
+        # Modify advantages. Build a new dict instead of writing into `inputs`:
+        # TRL buffers these batches and reuses them when num_iterations > 1.
         original_advantages = None
-        if cfg.enable_adaptive_loss and "advantages" in inputs and "rewards" in inputs:
-            original_advantages = inputs["advantages"].clone()
-            inputs["advantages"] = self._modify_advantages(
-                inputs["advantages"], inputs["rewards"], global_asr
-            )
+        if cfg.enable_adaptive_loss and "advantages" in inputs:
+            original_advantages = inputs["advantages"]
+            inputs = {
+                **inputs,
+                "advantages": self._modify_advantages(original_advantages, global_asr),
+            }
 
         # Main GRPO loss
         self._current_entropy_coef = entropy_coef
@@ -269,8 +256,8 @@ class AdaptiveGRPOTrainer(GRPOTrainer):
                 "adaptive/entropy_loss": entropy_loss.item() if isinstance(entropy_loss, torch.Tensor) else float(entropy_loss),
                 "adaptive/mean_entropy": me,
             }
-            if original_advantages is not None and "rewards" in inputs:
-                pos_mask = inputs["rewards"] > 0
+            if original_advantages is not None:
+                pos_mask = original_advantages > 0
                 if pos_mask.any():
                     log_dict["adaptive/pos_advantage_mean"] = inputs["advantages"][pos_mask].mean().item()
                     log_dict["adaptive/pos_advantage_original"] = original_advantages[pos_mask].mean().item()
